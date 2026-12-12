@@ -1,5 +1,11 @@
 import JSZip from 'jszip';
-import { FolderItem } from '../components/FileUpload';
+import type { FolderItem } from '../components/FileUpload';
+import { imageType, type DocumentAssets } from './documentAssets';
+
+interface ImportedDocuments {
+  documents: FolderItem[];
+  assets: DocumentAssets;
+}
 
 export interface GitHubRepoInfo {
   owner: string;
@@ -53,7 +59,7 @@ export function parseGitHubUrl(input: string): GitHubRepoInfo | null {
 export async function fetchGitHubRepoMarkdown(
   info: GitHubRepoInfo,
   onProgress?: (status: string, current: number, total: number) => void
-): Promise<FolderItem[]> {
+): Promise<ImportedDocuments> {
   const { owner, repo } = info;
   let branch = info.branch;
 
@@ -117,6 +123,7 @@ export async function fetchGitHubRepoMarkdown(
   const filesToFetch = markdownEntries.slice(0, 60);
   const total = filesToFetch.length;
   const results: FolderItem[] = [];
+  const remoteBase = `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(branch!)}/`;
 
   onProgress?.(`Found ${markdownEntries.length} markdown file(s). Fetching contents...`, 0, total);
 
@@ -127,7 +134,7 @@ export async function fetchGitHubRepoMarkdown(
     const batch = filesToFetch.slice(i, i + batchSize);
     const batchResults = await Promise.all(
       batch.map(async (item: any) => {
-        const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${item.path}`;
+        const rawUrl = remoteBase + item.path.split('/').map(encodeURIComponent).join('/');
         try {
           const res = await fetch(rawUrl);
           if (!res.ok) {
@@ -172,7 +179,11 @@ export async function fetchGitHubRepoMarkdown(
     return a.path.localeCompare(b.path);
   });
 
-  return results;
+  const repository = {
+    url: `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    ref: encodeURIComponent(branch!),
+  };
+  return { documents: results, assets: { remoteBase, repository } };
 }
 
 /**
@@ -181,17 +192,20 @@ export async function fetchGitHubRepoMarkdown(
 export async function unpackZipArchive(
   file: File,
   onProgress?: (status: string, current: number, total: number) => void
-): Promise<FolderItem[]> {
+): Promise<ImportedDocuments> {
   onProgress?.('Reading ZIP archive...', 0, 0);
 
   const arrayBuffer = await file.arrayBuffer();
   const zip = await JSZip.loadAsync(arrayBuffer);
 
   const validExtensions = ['.md', '.markdown', '.txt'];
-  const zipEntries = Object.values(zip.files).filter((entry) => {
+  const archiveFiles = Object.values(zip.files).filter((entry) => {
     if (entry.dir) return false;
     // Exclude OS metadata and git
     if (entry.name.includes('__MACOSX') || entry.name.includes('/.git/')) return false;
+    return true;
+  });
+  const zipEntries = archiveFiles.filter((entry) => {
     const lowerName = entry.name.toLowerCase();
     return validExtensions.some((ext) => lowerName.endsWith(ext));
   });
@@ -203,12 +217,12 @@ export async function unpackZipArchive(
   onProgress?.(`Unpacking ${zipEntries.length} markdown file(s)...`, 0, zipEntries.length);
 
   // Check if all files share a common single root directory (e.g. repo-main/...)
-  const firstSlashIdxs = zipEntries.map((e) => e.name.indexOf('/'));
+  const firstSlashIdxs = archiveFiles.map((e) => e.name.indexOf('/'));
   const allHaveDir = firstSlashIdxs.every((idx) => idx > 0);
   let commonPrefix = '';
   if (allHaveDir && zipEntries.length > 0) {
-    const candidate = zipEntries[0].name.slice(0, firstSlashIdxs[0] + 1);
-    if (zipEntries.every((e) => e.name.startsWith(candidate))) {
+    const candidate = archiveFiles[0].name.slice(0, firstSlashIdxs[0] + 1);
+    if (archiveFiles.every((e) => e.name.startsWith(candidate))) {
       commonPrefix = candidate;
     }
   }
@@ -241,5 +255,13 @@ export async function unpackZipArchive(
     return a.path.localeCompare(b.path);
   });
 
-  return results;
+  const files = new Map<string, () => Promise<Blob>>();
+  for (const entry of archiveFiles) {
+    const type = imageType(entry.name);
+    if (!type) continue;
+    files.set(entry.name.slice(commonPrefix.length), async () =>
+      new Blob([await entry.async('arraybuffer')], { type }),
+    );
+  }
+  return { documents: results, assets: { files } };
 }

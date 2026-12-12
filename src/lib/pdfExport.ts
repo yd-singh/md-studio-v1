@@ -1,117 +1,51 @@
-import { toCanvas } from 'html-to-image';
-import { jsPDF } from 'jspdf';
-import { ThemeConfig } from './themes';
+import { exportTitle, prepareDocument, type DocumentExport } from './exportContent';
 
-export interface ExportPdfOptions {
-  contentElement: HTMLElement;
-  fileName: string;
-  themeConfig: ThemeConfig;
-}
+const printStyle = `
+  @page { margin: 17mm; }
+  body { font: 11pt/1.55 Arial, sans-serif; color: #232235; }
+  h1, h2, h3, h4, h5, h6 { line-height: 1.2; break-after: avoid; }
+  h1 { font-size: 24pt; } h2 { font-size: 17pt; } h3 { font-size: 14pt; }
+  p, li { orphans: 2; widows: 2; overflow-wrap: anywhere; }
+  a { color: #342c80; }
+  hr { border: 0; border-top: 1px solid #dddbe4; }
+  pre, code { font-family: ui-monospace, monospace; font-size: 9pt; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f4f8; padding: 10pt; }
+  blockquote { margin-left: 0; border-left: 2pt solid #a6a0bb; padding-left: 12pt; }
+  table { border-collapse: collapse; width: 100%; }
+  thead { display: table-header-group; }
+  tr, figure { break-inside: avoid; }
+  td, th { border: 1px solid #dddbe4; padding: 5pt; overflow-wrap: anywhere; }
+  th { text-align: left; background: #f5f4f8; }
+  figure { margin: 12pt 0; text-align: center; }
+  img { max-width: 100%; max-height: 225mm; object-fit: contain; height: auto; }
+  .export-diagram img { display: block; margin: auto; }
+  .export-mermaid-caption { break-after: avoid; }
+  .export-image-note { color: #635e70; }
+`;
 
-/**
- * Exports a markdown DOM element to a crisp, high-resolution multi-page PDF.
- * Uses html-to-image (native browser SVG foreignObject rendering engine)
- * which completely supports modern CSS specifications including Tailwind v4's
- * oklch() color spaces, eliminating html2canvas's "unsupported color function oklch" error.
- */
-export async function exportMarkdownToPdf({
-  contentElement,
-  fileName,
-  themeConfig,
-}: ExportPdfOptions): Promise<void> {
-  const clone = contentElement.cloneNode(true) as HTMLElement;
-
-  const bgColor = themeConfig.variables['--md-bg'] || '#ffffff';
-  const textColor = themeConfig.variables['--md-text'] || '#1e293b';
-  const headingColor = themeConfig.variables['--md-heading'] || '#0f172a';
-  const borderColor = themeConfig.variables['--md-border'] || '#e2e8f0';
-  const codeBgColor = themeConfig.variables['--md-code-bg'] || '#f8fafc';
-  const fontFamily = themeConfig.variables['--md-font-body'] || 'system-ui, -apple-system, sans-serif';
-
-  // Apply explicit styling for the printed sheet
-  clone.className = `markdown-content ${themeConfig.className || ''}`;
-  clone.style.width = '820px';
-  clone.style.maxWidth = '820px';
-  clone.style.backgroundColor = bgColor;
-  clone.style.color = textColor;
-  clone.style.padding = '40px';
-  clone.style.position = 'fixed';
-  clone.style.top = '0';
-  clone.style.left = '0';
-  clone.style.zIndex = '-9999';
-  clone.style.opacity = '1';
-  clone.style.pointerEvents = 'none';
-  clone.style.boxSizing = 'border-box';
-  clone.style.fontFamily = fontFamily;
-
-  // Enhance heading and block elements in the clone
-  clone.querySelectorAll('*').forEach((node) => {
-    const el = node as HTMLElement;
-    if (el.tagName && /^H[1-6]$/.test(el.tagName)) {
-      el.style.color = headingColor;
-    }
-    if (el.tagName === 'PRE' || el.tagName === 'CODE') {
-      el.style.backgroundColor = codeBgColor;
-      el.style.color = textColor;
-      el.style.borderColor = borderColor;
-    }
-    if (el.tagName === 'TABLE' || el.tagName === 'TH' || el.tagName === 'TD') {
-      el.style.borderColor = borderColor;
-    }
-  });
-
-  // Remove any copy buttons or interactive overlays
-  clone.querySelectorAll('button').forEach((btn) => {
-    btn.remove();
-  });
-
-  document.body.appendChild(clone);
-
+export async function printDocument(source: DocumentExport) {
+  const { content, omissions } = await prepareDocument(source, 'svg');
+  const frame = document.createElement('iframe');
+  frame.title = 'Print document';
+  frame.style.cssText = 'position:fixed;bottom:0;right:0;width:0;height:0;border:0;visibility:hidden';
+  frame.setAttribute('aria-hidden', 'true');
+  const loaded = new Promise<void>(resolve => frame.addEventListener('load', () => resolve(), { once: true }));
+  const title = document.createElement('title');
+  title.textContent = exportTitle(source.fileName);
+  frame.srcdoc = `<!doctype html><html lang="en"><head><meta charset="utf-8"><base href="about:srcdoc">${title.outerHTML}<style>${printStyle}</style></head><body>${content.innerHTML}</body></html>`;
+  document.body.append(frame);
   try {
-    // Small delay to allow any pending math/mermaid/diagram renders to settle
-    await new Promise((resolve) => setTimeout(resolve, 150));
-
-    // Render using html-to-image
-    const canvas = await toCanvas(clone, {
-      backgroundColor: bgColor,
-      width: 820,
-      pixelRatio: 2, // 2x high-resolution output
-      fontEmbedCSS: '', // Avoid cross-origin stylesheet CORS warnings
-      cacheBust: false,
-    });
-
-    const imgData = canvas.toDataURL('image/jpeg', 0.95);
-    const pdf = new jsPDF({
-      orientation: 'portrait',
-      unit: 'mm',
-      format: 'a4',
-    });
-
-    const pdfWidth = pdf.internal.pageSize.getWidth();
-    const pdfHeight = pdf.internal.pageSize.getHeight();
-    const imgWidth = pdfWidth;
-    const imgHeight = (canvas.height * pdfWidth) / canvas.width;
-
-    let heightLeft = imgHeight;
-    let position = 0;
-
-    // First page
-    pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight, undefined, 'FAST');
-    heightLeft -= pdfHeight;
-
-    // Multi-page handling
-    while (heightLeft > 0) {
-      position = heightLeft - imgHeight;
-      pdf.addPage();
-      pdf.addImage(imgData, 'JPEG', 0, position, imgWidth, imgHeight, undefined, 'FAST');
-      heightLeft -= pdfHeight;
-    }
-
-    const cleanBaseName = fileName.replace(/\.md$/i, '') || 'document';
-    pdf.save(`${cleanBaseName}.pdf`);
-  } finally {
-    if (document.body.contains(clone)) {
-      document.body.removeChild(clone);
-    }
+    await loaded;
+    const target = frame.contentWindow;
+    if (!target) throw new Error('The print view is unavailable.');
+    target.addEventListener('afterprint', () => frame.remove(), { once: true });
+    target.focus();
+    target.print();
+    // Some browsers do not dispatch afterprint on a nested window.
+    setTimeout(() => frame.remove(), 120_000);
+    return omissions;
+  } catch (error) {
+    frame.remove();
+    throw error;
   }
 }

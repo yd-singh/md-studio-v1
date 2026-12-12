@@ -12,12 +12,12 @@
     "lint": "tsc --noEmit"
   },
   "dependencies": {
+    "@mermaid-js/layout-elk": "0.2.0",
     "@tailwindcss/vite": "^4.1.14",
     "@vitejs/plugin-react": "^5.0.4",
     "clsx": "^2.1.1",
+    "docx": "^9.16.2",
     "highlight.js": "^11.11.1",
-    "html-to-image": "^1.11.13",
-    "jspdf": "^4.2.1",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
     "mermaid": "^11.12.3",

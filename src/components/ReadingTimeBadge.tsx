@@ -22,7 +22,7 @@ export function ReadingTimeBadge({
   }
 
   return (
-    <div className="relative inline-block no-print">
+    <div className="relative hidden sm:inline-block no-print">
       <div
         onMouseEnter={() => setShowTooltip(true)}
         onMouseLeave={() => setShowTooltip(false)}

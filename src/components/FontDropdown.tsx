@@ -38,7 +38,7 @@ export const FontDropdown: React.FC<FontDropdownProps> = ({
   }, [isOpen]);
 
   return (
-    <div className="relative inline-block text-left" ref={dropdownRef}>
+    <div className="reader-style-control relative inline-block text-left" ref={dropdownRef}>
       <button
         type="button"
         onClick={() => setIsOpen(!isOpen)}
@@ -49,10 +49,12 @@ export const FontDropdown: React.FC<FontDropdownProps> = ({
           backgroundColor: bgColor || 'transparent',
         }}
         title="Select Document Typography"
+        aria-label={`Font, ${activeFont.label}`}
+        aria-expanded={isOpen}
       >
         <Type className="w-3.5 h-3.5 opacity-70" />
         <span 
-          className="font-semibold" 
+          className="reader-style-label font-semibold"
           style={{ fontFamily: activeFont.fontBody }}
         >
           {activeFont.label}
@@ -62,7 +64,7 @@ export const FontDropdown: React.FC<FontDropdownProps> = ({
 
       {isOpen && (
         <div 
-          className="absolute right-0 mt-2 w-72 sm:w-84 rounded-2xl bg-white dark:bg-slate-900 shadow-2xl border border-slate-200/90 dark:border-slate-800 py-2 z-50 animate-in fade-in slide-in-from-top-2 text-slate-800 dark:text-slate-200 focus:outline-hidden"
+          className="reader-style-menu absolute right-0 mt-2 w-72 sm:w-84 rounded-2xl bg-white dark:bg-slate-900 shadow-2xl border border-slate-200/90 dark:border-slate-800 py-2 z-50 animate-in fade-in slide-in-from-top-2 text-slate-800 dark:text-slate-200 focus:outline-hidden"
           style={{ maxHeight: 'calc(100vh - 120px)', overflowY: 'auto' }}
         >
           <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">

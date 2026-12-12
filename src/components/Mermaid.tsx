@@ -1,307 +1,342 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import mermaid from 'mermaid';
-import { TransformWrapper, TransformComponent } from 'react-zoom-pan-pinch';
-import { Maximize2, Minimize2, Download, ZoomIn, ZoomOut, RotateCcw, Code, Image as ImageIcon } from 'lucide-react';
-import { clsx } from 'clsx';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { TransformWrapper, TransformComponent, type ReactZoomPanPinchRef } from 'react-zoom-pan-pinch';
+import { ArrowDownToLine, Check, Copy, Expand, Scan, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { downloadFile, rasterizeImage } from '../lib/imageExport';
+import { renderMermaid, stateName, svgBlob, type DiagramDirection, type DiagramLayout, type RenderedDiagram } from '../lib/mermaidRender';
+import { MotionControl } from './MotionControl';
 
 interface MermaidProps {
   chart: string;
   isDark?: boolean;
 }
 
-export const Mermaid: React.FC<MermaidProps> = ({ chart, isDark = false }) => {
+function architectureArrowDirections(edge: SVGGeometryElement, length: number) {
+  // Architecture diagrams draw arrowheads as separate polygons instead of SVG markers.
+  const arrows = edge.parentElement?.querySelectorAll(':scope > polygon.arrow');
+  const matrix = edge.getScreenCTM();
+  if (!arrows?.length || !matrix) return { forward: false, reverse: false };
+  if (arrows.length > 1) return { forward: true, reverse: true };
+
+  const { x, y, width, height } = arrows[0].getBoundingClientRect();
+  const distanceToArrow = (point: DOMPoint) => Math.hypot(point.x - x - width / 2, point.y - y - height / 2);
+  const start = edge.getPointAtLength(0).matrixTransform(matrix);
+  const end = edge.getPointAtLength(length).matrixTransform(matrix);
+  const reverse = distanceToArrow(start) < distanceToArrow(end);
+  return { forward: !reverse, reverse };
+}
+
+function DiagramGraphic({ diagram, selected, onSelect }: {
+  diagram: RenderedDiagram;
+  selected?: string;
+  onSelect?: (id: string | undefined) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
-  const [svg, setSvg] = useState<string>('');
-  const [error, setError] = useState<string | null>(null);
-  const [isFullScreen, setIsFullScreen] = useState(false);
-  const [viewMode, setViewMode] = useState<'chart' | 'code'>('chart');
-  const renderedSvg = useMemo(() => {
-    if (!svg) return '';
-    return svg
-      // 1. Expand foreignObject height by 24px and ensure overflow: visible so multi-line text is never clipped
-      .replace(/<foreignObject([^>]*?)height="([^"]+)"([^>]*?)>/gi, (_match, before, h, after) => {
-        const numH = parseFloat(h);
-        const newH = isNaN(numH) ? h : Math.round(numH + 24);
-        return `<foreignObject${before}height="${newH}" style="overflow: visible !important;"${after}>`;
-      })
-      // 2. Clear any clipping or overflow restrictions in SVG nodes
-      .replace(/overflow:\s*hidden/gi, 'overflow: visible')
-      .replace(/text-overflow:\s*ellipsis/gi, 'text-overflow: clip')
-      .replace(/white-space:\s*nowrap/gi, 'white-space: normal')
-      // 3. Inject explicit anti-clipping CSS directly into the SVG stylesheet
-      .replace(/<\/style>/i, `
-        .node foreignObject, .label foreignObject {
-          overflow: visible !important;
-        }
-        .node foreignObject div, .label foreignObject div {
-          overflow: visible !important;
-          line-height: 1.32 !important;
-          box-sizing: border-box !important;
-          padding-bottom: 6px !important;
-        }
-        .node text, .label text {
-          dominant-baseline: central !important;
-          line-height: 1.32 !important;
-        }
-      </style>`);
-  }, [svg]);
+  const markup = useMemo(() => ({ __html: diagram.svg }), [diagram.svg]);
+
+  useLayoutEffect(() => {
+    const svg = ref.current?.querySelector('svg');
+    if (!svg) return;
+    const cleanup: Array<() => void> = [];
+    const edges = svg.querySelectorAll<SVGGeometryElement>(
+      ':is(path,line,polyline)[marker-start], :is(path,line,polyline)[marker-end], path[data-edge], .messageLine0, .messageLine1, .architecture-edges > g > path.edge',
+    );
+    for (const edge of edges) {
+      if (edge.closest('defs, marker') || typeof edge.getTotalLength !== 'function') continue;
+      const length = edge.getTotalLength();
+      if (!(length > 0)) continue;
+      const { markerStart, markerEnd } = getComputedStyle(edge);
+      const { reverse, forward } = edge.matches('.architecture-edges > g > path.edge')
+        ? architectureArrowDirections(edge, length)
+        : { reverse: markerStart.startsWith('url('), forward: markerEnd.startsWith('url(') };
+      if (!forward && !reverse) continue;
+
+      // Paint moving pulses above the original stroke so a solid or dashed connection keeps its meaning.
+      const layer = document.createElementNS(svg.namespaceURI, 'g');
+      layer.setAttribute('class', 'diagram-edge-motion');
+      layer.setAttribute('aria-hidden', 'true');
+      const pulse = document.createElementNS(svg.namespaceURI, edge.localName);
+      for (const name of ['d', 'x1', 'x2', 'y1', 'y2', 'points', 'transform', 'pathLength', 'clip-path']) {
+        const value = edge.getAttribute(name);
+        if (value !== null) pulse.setAttribute(name, value);
+      }
+      if (forward) layer.append(pulse.cloneNode());
+      if (reverse) {
+        pulse.setAttribute('class', 'diagram-edge-reverse');
+        layer.append(pulse);
+      }
+      edge.classList.add('diagram-motion-source');
+      edge.after(layer);
+      cleanup.push(() => {
+        layer.remove();
+        edge.classList.remove('diagram-motion-source');
+      });
+    }
+    return () => cleanup.forEach(remove => remove());
+  }, [markup]);
 
   useEffect(() => {
-    mermaid.initialize({
-      startOnLoad: false,
-      theme: isDark ? 'dark' : 'default',
-      securityLevel: 'loose',
-      fontFamily: 'ui-sans-serif, system-ui, -apple-system, sans-serif',
-      flowchart: {
-        htmlLabels: true,
-        useMaxWidth: true,
-        padding: 24,
-        nodeSpacing: 50,
-        rankSpacing: 50,
-      },
-      themeVariables: {
-        fontFamily: 'ui-sans-serif, system-ui, -apple-system, sans-serif',
-        fontSize: '13px',
-        primaryTextColor: isDark ? '#e2e8f0' : '#1e293b',
-        secondaryTextColor: isDark ? '#cbd5e1' : '#334155',
-        tertiaryTextColor: isDark ? '#cbd5e1' : '#475569',
-        lineColor: isDark ? '#94a3b8' : '#475569',
-        nodeTextColor: isDark ? '#e2e8f0' : '#1e293b',
-        edgeLabelBackground: isDark ? '#0f172a' : '#ffffff',
-      },
-      themeCSS: `
-        .label foreignObject {
-          overflow: visible !important;
+    const root = ref.current;
+    const state = diagram.state;
+    if (!root || !onSelect || !state) return;
+    const connected = state.edges.filter(edge => edge.start === selected || edge.end === selected);
+    const nodes = new Set(connected.flatMap(edge => [edge.start, edge.end]));
+    const edges = new Set(connected.map(edge => edge.id));
+    const nodeElements = Array.from(root.querySelectorAll<SVGGElement>('g.node, g.cluster'));
+    const edgeElements = Array.from(root.querySelectorAll('[data-edge][data-id], .edgeLabels [data-id]'));
+    const cleanup: Array<() => void> = [];
+
+    for (const element of nodeElements) {
+      const nodeId = /^state-(.+)-\d+$/.exec(element.id)?.[1];
+      const node = state.nodes.find(item => item.domId === element.id || item.id === (element.dataset.id || nodeId));
+      const id = node?.id || '';
+      if (!node || !state.edges.some(edge => edge.start === id || edge.end === id)) continue;
+      const toggle = () => onSelect(selected === id ? undefined : id);
+      const handleKey = (event: KeyboardEvent) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          toggle();
         }
-        .label foreignObject div {
-          line-height: 1.32 !important;
-          overflow: visible !important;
-          padding-bottom: 6px !important;
-        }
-        .node text, .node .label {
-          line-height: 1.32 !important;
-        }
-      `,
-    });
-
-    const renderChart = async () => {
-      try {
-        if (!ref.current) return;
-        
-        const id = `mermaid-${Math.random().toString(36).substr(2, 9)}`;
-        const { svg } = await mermaid.render(id, chart);
-        setSvg(svg);
-        setError(null);
-      } catch (err) {
-        console.error('Mermaid rendering error:', err);
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        
-        if (errorMessage.includes('dynamically imported module')) {
-          setError('Failed to load Mermaid diagram module. Please try refreshing the page.');
-        } else {
-          setError('Failed to render diagram. Please check syntax.');
-        }
-      }
-    };
-
-    renderChart();
-  }, [chart, isDark]);
-
-  const handleDownload = () => {
-    if (!renderedSvg) return;
-
-    const downloadSvgFallback = () => {
-      const blob = new Blob([renderedSvg], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'diagram.svg';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    };
-
-    try {
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(renderedSvg, 'image/svg+xml');
-      const svgEl = doc.documentElement;
-
-      if (!svgEl || svgEl.nodeName.toLowerCase() !== 'svg') {
-        downloadSvgFallback();
-        return;
-      }
-
-      svgEl.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-
-      const viewBox = (svgEl.getAttribute('viewBox') || '').split(/\s+/).map(Number);
-      const vbWidth = Number.isFinite(viewBox[2]) ? viewBox[2] : 0;
-      const vbHeight = Number.isFinite(viewBox[3]) ? viewBox[3] : 0;
-      const attrWidth = parseFloat(svgEl.getAttribute('width') || '0');
-      const attrHeight = parseFloat(svgEl.getAttribute('height') || '0');
-      const width = Math.max(vbWidth || attrWidth, 600);
-      const height = Math.max(vbHeight || attrHeight, 400);
-
-      const serialized = new XMLSerializer().serializeToString(svgEl);
-      const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(serialized)}`;
-
-      const img = new Image();
-      img.onload = () => {
-        const scale = 2;
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.round(width * scale);
-        canvas.height = Math.round(height * scale);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          downloadSvgFallback();
-          return;
-        }
-
-        ctx.fillStyle = isDark ? '#020617' : '#ffffff';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-        canvas.toBlob((blob) => {
-          if (!blob) {
-            downloadSvgFallback();
-            return;
-          }
-          const pngUrl = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = pngUrl;
-          a.download = 'diagram.png';
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          URL.revokeObjectURL(pngUrl);
-        }, 'image/png');
       };
-
-      img.onerror = () => {
-        downloadSvgFallback();
+      const handleClick = (event: MouseEvent) => {
+        if (!(event.target instanceof Element && event.target.closest('a'))) toggle();
       };
-
-      img.src = svgDataUrl;
-    } catch (_error) {
-      downloadSvgFallback();
+      element.setAttribute('tabindex', '0');
+      element.setAttribute('role', 'button');
+      element.setAttribute('aria-label', `Highlight transitions for ${stateName(node, id)}`);
+      element.setAttribute('aria-pressed', String(id === selected));
+      element.classList.toggle('diagram-dimmed', Boolean(selected) && !nodes.has(id));
+      element.classList.toggle('diagram-selected', id === selected);
+      element.addEventListener('click', handleClick);
+      element.addEventListener('keydown', handleKey);
+      cleanup.push(() => {
+        element.removeEventListener('click', handleClick);
+        element.removeEventListener('keydown', handleKey);
+      });
     }
-  };
 
-  if (error) {
-    return (
-      <div 
-        data-role="mermaid-container"
-        data-mermaid-code={chart}
-        className="p-4 bg-red-50 border border-red-100 rounded-lg text-red-600 text-sm font-mono whitespace-pre-wrap"
-      >
-        {error}
-        <div className="mt-2 text-xs opacity-75">Source:</div>
-        <pre className="mt-1 text-xs opacity-75 overflow-x-auto">{chart}</pre>
-      </div>
-    );
-  }
+    for (const element of edgeElements) {
+      const id = element.getAttribute('data-id') || '';
+      const isConnected = edges.has(id) || edges.has(id.replace(/_\d+$/, ''));
+      element.classList.toggle('diagram-dimmed', Boolean(selected) && !isConnected);
+      if (element.matches('path[data-edge]')) {
+        element.classList.toggle('diagram-connected-edge', isConnected);
+      }
+    }
+    return () => cleanup.forEach(fn => fn());
+  }, [diagram, onSelect, selected]);
 
   return (
-    <div
-      data-role="mermaid-container"
-      data-mermaid-code={chart}
-      className={clsx(
-        "my-8 rounded-xl overflow-hidden shadow-sm border",
-        isDark ? "bg-slate-950 border-slate-700" : "bg-white border-slate-200",
-        isFullScreen && "fixed inset-0 z-[100] m-0 rounded-none h-screen flex flex-col",
-      )}
-    >
-      <div
-        className={clsx(
-          "flex items-center justify-between px-4 py-2 border-b shrink-0",
-          isDark ? "bg-slate-900 border-slate-700" : "bg-slate-50 border-slate-200",
-        )}
-      >
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setViewMode('chart')}
-            className={clsx(
-              "p-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors",
-              viewMode === 'chart' ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-700"
-            )}
-          >
-            <ImageIcon className="w-3.5 h-3.5" />
-            Chart
-          </button>
-          <button
-            onClick={() => setViewMode('code')}
-            className={clsx(
-              "p-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors",
-              viewMode === 'code' ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-700"
-            )}
-          >
-            <Code className="w-3.5 h-3.5" />
-            Code
-          </button>
-        </div>
+    <div className="mermaid-diagram" ref={ref}
+      style={{ width: diagram.width }}
+      dangerouslySetInnerHTML={markup} />
+  );
+}
 
-        <div className="flex items-center gap-2">
-          {viewMode === 'chart' && (
-            <button
-              onClick={handleDownload}
-              className="p-1.5 text-slate-500 hover:text-slate-700 hover:bg-slate-200/50 rounded-md transition-colors"
-              title="Download PNG"
-            >
-              <Download className="w-4 h-4" />
-            </button>
-          )}
-          <button
-            onClick={() => setIsFullScreen(!isFullScreen)}
-            className="p-1.5 text-slate-500 hover:text-slate-700 hover:bg-slate-200/50 rounded-md transition-colors"
-            title={isFullScreen ? "Exit Full Screen" : "Full Screen"}
-          >
-            {isFullScreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+function DiagramCanvas({ diagram, inline }: { diagram: RenderedDiagram; inline?: boolean }) {
+  const controls = useRef<ReactZoomPanPinchRef>(null);
+  const viewport = useRef<HTMLDivElement>(null);
+  const [zoom, setZoom] = useState(1);
+  const [selected, setSelected] = useState<string>();
+
+  function center(scale?: number) {
+    const space = viewport.current;
+    if (!space || !controls.current) return;
+    const fit = Math.max(0.02, Math.min(1, (space.clientWidth - 36) / diagram.width, (space.clientHeight - 54) / diagram.height));
+    const next = scale ?? fit;
+    controls.current.setTransform((space.clientWidth - diagram.width * next) / 2, (space.clientHeight - diagram.height * next) / 2, next, 0);
+  }
+
+  useLayoutEffect(() => {
+    if (!viewport.current) return;
+    const observer = new ResizeObserver(() => center());
+    observer.observe(viewport.current);
+    return () => observer.disconnect();
+  }, [diagram]);
+
+  return (
+    <div className={inline ? 'diagram-canvas diagram-canvas-inline' : 'diagram-canvas'}>
+      <div className="diagram-navigation no-print" role="group" aria-label="Diagram controls">
+        <div className="diagram-actions">
+          <button type="button" className="diagram-button" onClick={() => controls.current?.zoomOut(0.24, 0)} aria-label="Zoom out"><ZoomOut size={17} /></button>
+          <output aria-label="Zoom level">{Math.round(zoom * 100)}%</output>
+          <button type="button" className="diagram-button" onClick={() => controls.current?.zoomIn(0.24, 0)} aria-label="Zoom in"><ZoomIn size={17} /></button>
+          <button type="button" className="diagram-button" onClick={() => center(1)} aria-label="Actual size">100%</button>
+        </div>
+        {inline && Boolean(diagram.state?.edges.length) && (
+          <span className="diagram-navigation-hint">Select a state to highlight its connections</span>
+        )}
+        <div className="diagram-actions">
+          {selected && <button type="button" className="diagram-button" onClick={() => setSelected(undefined)}>Clear highlight</button>}
+          <button type="button" className="diagram-button diagram-reset" onClick={() => { center(); setSelected(undefined); }}>
+            <Scan size={16} /> Reset view
           </button>
         </div>
       </div>
-
-      <div className={clsx("relative", isDark ? "bg-slate-950" : "bg-white", isFullScreen ? "flex-1 overflow-hidden" : "overflow-x-auto")}>
-        {viewMode === 'code' ? (
-          <pre className="p-4 text-sm font-mono text-slate-700 bg-slate-50 h-full overflow-auto m-0 border-none rounded-none">
-            {chart}
-          </pre>
-        ) : (
-          isFullScreen ? (
-            <TransformWrapper 
-              initialScale={1} 
-              minScale={0.5} 
-              maxScale={4} 
-              centerOnInit={true}
-              limitToBounds={false}
-            >
-              {({ zoomIn, zoomOut, resetTransform }) => (
-                <>
-                  <div className="absolute bottom-4 right-4 flex items-center gap-2 bg-white/90 backdrop-blur shadow-lg border border-slate-200 p-1.5 rounded-lg z-10">
-                    <button onClick={() => zoomIn()} className="p-1.5 hover:bg-slate-100 rounded-md"><ZoomIn className="w-4 h-4" /></button>
-                    <button onClick={() => zoomOut()} className="p-1.5 hover:bg-slate-100 rounded-md"><ZoomOut className="w-4 h-4" /></button>
-                    <button onClick={() => resetTransform()} className="p-1.5 hover:bg-slate-100 rounded-md"><RotateCcw className="w-4 h-4" /></button>
-                  </div>
-                  <TransformComponent 
-                    wrapperClass="!w-full !h-full" 
-                    contentClass="!w-full !h-full flex items-center justify-center"
-                  >
-                    <div 
-                      className="mermaid-diagram w-full h-full flex items-center justify-center p-8"
-                      dangerouslySetInnerHTML={{ __html: renderedSvg }}
-                    />
-                  </TransformComponent>
-                </>
-              )}
-            </TransformWrapper>
-          ) : (
-            <div 
-              ref={ref}
-              className="mermaid-diagram p-4 flex justify-center min-w-full"
-              dangerouslySetInnerHTML={{ __html: renderedSvg }}
-            />
-          )
-        )}
+      <div className="diagram-viewport" ref={viewport} tabIndex={0}
+        style={inline ? { aspectRatio: diagram.width / diagram.height } : undefined}
+        aria-label="Diagram canvas. Use arrow keys to pan."
+        onKeyDown={event => {
+          if (event.target !== event.currentTarget || !controls.current) return;
+          const direction = { ArrowUp: [0, 48], ArrowDown: [0, -48], ArrowLeft: [48, 0], ArrowRight: [-48, 0] }[event.key];
+          if (!direction) return;
+          event.preventDefault();
+          const { positionX, positionY, scale } = controls.current.state;
+          controls.current.setTransform(positionX + direction[0], positionY + direction[1], scale, 0);
+        }}
+      >
+        <TransformWrapper
+          ref={controls}
+          minScale={0.02}
+          maxScale={5}
+          limitToBounds={false}
+          doubleClick={{ disabled: true }}
+          onTransformed={(_, state) => setZoom(state.scale)}
+        >
+          <TransformComponent wrapperClass="!w-full !h-full" contentClass="diagram-canvas-content">
+            <DiagramGraphic key={diagram.svg} diagram={diagram} selected={selected} onSelect={setSelected} />
+          </TransformComponent>
+        </TransformWrapper>
       </div>
     </div>
   );
-};
+}
+
+export function Mermaid({ chart, isDark = false }: MermaidProps) {
+  const [view, setView] = useState<'diagram' | 'transitions' | 'source'>('diagram');
+  const [diagram, setDiagram] = useState<RenderedDiagram>();
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [layout, setLayout] = useState<DiagramLayout>('auto');
+  const [direction, setDirection] = useState<DiagramDirection>('source');
+  const [expanded, setExpanded] = useState(false);
+  const [copyState, setCopyState] = useState<'copied' | 'failed'>();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const expandButton = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let current = true;
+    setStatus('loading');
+    renderMermaid(chart, { isDark, layout, direction }).then(result => {
+      if (!current) return;
+      setDiagram(result);
+      setStatus('ready');
+      if (!result.state?.edges.length) setView(value => value === 'transitions' ? 'diagram' : value);
+    }).catch(error => {
+      if (!current) return;
+      console.warn('Mermaid diagram could not render.', error);
+      setStatus('error');
+    });
+    return () => { current = false; };
+  }, [chart, isDark, layout, direction]);
+
+  useLayoutEffect(() => {
+    if (expanded && dialog.current && !dialog.current.open) dialog.current.showModal();
+  }, [expanded]);
+
+  async function downloadDiagram() {
+    if (!diagram) return;
+    try {
+      const { png } = await rasterizeImage(svgBlob(diagram), 2, isDark ? '#181927' : '#fff');
+      downloadFile(png, 'diagram.png');
+    } catch {
+      downloadFile(svgBlob(diagram), 'diagram.svg');
+    }
+  }
+
+  async function copySource() {
+    try {
+      await navigator.clipboard.writeText(chart);
+      setCopyState('copied');
+    } catch {
+      setCopyState('failed');
+      setView('source');
+    }
+    setTimeout(() => setCopyState(undefined), 1800);
+  }
+
+  const state = diagram?.state;
+  const stateNames = new Map(state?.nodes.map(node => [node.id, stateName(node, node.id)]));
+  const views = state?.edges.length ? ['diagram', 'transitions', 'source'] as const : ['diagram', 'source'] as const;
+
+  return (
+    <figure className="mermaid-card" data-role="mermaid-container" data-mermaid-code={chart} data-layout={layout} data-direction={direction}>
+      <div className="diagram-toolbar no-print">
+        <div className="diagram-views" role="group" aria-label="Diagram view">
+          {views.map(tab => (
+            <button type="button" key={tab} className="diagram-tab" aria-pressed={view === tab} onClick={() => setView(tab)}>
+              {tab === 'diagram' ? 'Diagram' : tab === 'source' ? 'Source' : 'Transitions'}
+            </button>
+          ))}
+        </div>
+        <div className="diagram-actions">
+          <button type="button" className="diagram-button" aria-label="Copy Mermaid code" title="Copy Mermaid code" onClick={copySource}>
+            {copyState === 'copied' ? <Check size={17} /> : <Copy size={17} />}
+          </button>
+          <span className="sr-only" role="status">{copyState === 'copied' ? 'Mermaid code copied' : copyState === 'failed' ? 'Select the Mermaid code to copy it' : ''}</span>
+          <button type="button" className="diagram-button" aria-label="Download diagram image" title="Download diagram image" disabled={status !== 'ready'} onClick={downloadDiagram}>
+            <ArrowDownToLine size={17} />
+          </button>
+          <button type="button" className="diagram-button diagram-expand" ref={expandButton} disabled={status !== 'ready'} onClick={() => setExpanded(true)}>
+            <Expand size={16} /> Expand
+          </button>
+        </div>
+      </div>
+      {view === 'diagram' && (
+        <div className="diagram-settings no-print">
+          <div className="diagram-views" role="group" aria-label="Diagram layout">
+            <span>Layout</span>
+            {(['auto', 'elk', 'dagre'] as const).map(value => (
+              <button type="button" key={value} className="diagram-tab" aria-pressed={layout === value} onClick={() => setLayout(value)}>
+                {value === 'auto' ? 'Auto' : value === 'elk' ? 'ELK' : 'Dagre'}
+              </button>
+            ))}
+          </div>
+          {state && <div className="diagram-views" role="group" aria-label="Diagram direction">
+            <span>Direction</span>
+            {(['source', 'TB', 'LR'] as const).map(value => (
+              <button type="button" key={value} className="diagram-tab" aria-pressed={direction === value} onClick={() => setDirection(value)}>
+                {value === 'source' ? 'Source' : value === 'TB' ? 'Vertical' : 'Horizontal'}
+              </button>
+            ))}
+          </div>}
+        </div>
+      )}
+      {view === 'source' ? (
+        <pre className="diagram-source"><code>{chart}</code></pre>
+      ) : view === 'transitions' && state ? (
+        <div className="diagram-transitions" tabIndex={0} aria-label="State transitions">
+          <table>
+            <thead><tr><th scope="col">From</th><th scope="col">Action</th><th scope="col">To</th></tr></thead>
+            <tbody>{state.edges.map(edge => (
+              <tr key={edge.id}><td>{stateNames.get(edge.start) || edge.start}</td><td>{edge.label || '—'}</td><td>{stateNames.get(edge.end) || edge.end}</td></tr>
+            ))}</tbody>
+          </table>
+        </div>
+      ) : (
+        <div className="diagram-preview" aria-busy={status === 'loading'}>
+          {status === 'error' ? (
+            <div className="diagram-message" role="alert">
+              This diagram couldn’t render. <button type="button" onClick={() => setView('source')}>View source</button>
+            </div>
+          ) : diagram && !expanded ? (
+            <DiagramCanvas key={diagram.svg} diagram={diagram} inline />
+          ) : (
+            <span className="diagram-message" role="status">{expanded ? 'Diagram expanded' : 'Rendering diagram…'}</span>
+          )}
+        </div>
+      )}
+      {expanded && diagram && (
+        <dialog ref={dialog} className="diagram-dialog no-print" aria-label="Diagram explorer"
+          onClose={() => { setExpanded(false); expandButton.current?.focus(); }}>
+          <header>
+            <div><strong>Diagram explorer</strong><p>Drag to pan · Pinch or scroll to zoom{state ? ' · Select a state to highlight its connections' : ''}</p></div>
+            <div className="diagram-actions">
+              <MotionControl />
+              <button type="button" className="diagram-button" aria-label="Close diagram explorer" onClick={() => dialog.current?.close()} autoFocus><X size={20} /></button>
+            </div>
+          </header>
+          <DiagramCanvas diagram={diagram} />
+        </dialog>
+      )}
+    </figure>
+  );
+}

@@ -121,3 +121,64 @@ export function calculateMetrics(markdown: string): MarkdownMetrics {
     headingCount: headings.length,
   };
 }
+
+interface HtmlNode {
+  type: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  position?: { start: { line: number } };
+  children?: HtmlNode[];
+}
+
+const sourceBlocks = /^(?:h[1-6]|p|li|pre|tr|hr|blockquote)$/;
+
+export function markMarkdownStructure() {
+  return (root: HtmlNode) => {
+    const used = new Set<string>();
+
+    function textOf(node: HtmlNode): string {
+      if (node.type === 'text') return node.value || '';
+      if (node.tagName === 'img') return String(node.properties?.alt || '');
+      return node.children?.map(textOf).join('') || '';
+    }
+
+    function visit(node: HtmlNode) {
+      if (node.type === 'element' && node.tagName && sourceBlocks.test(node.tagName)) {
+        const properties = node.properties ??= {};
+        if (node.position) properties.dataSourceLine = node.position.start.line;
+        if (/^h[1-6]$/.test(node.tagName)) {
+          const base = textOf(node).toLowerCase().trim().replace(/[^\p{L}\p{N}_\s-]/gu, '').replace(/\s+/g, '-').replace(/-+/g, '-') || 'section';
+          let id = base;
+          let suffix = 0;
+          while (used.has(id)) id = `${base}-${++suffix}`;
+          used.add(id);
+          properties.id = id;
+        }
+      }
+      node.children?.forEach(visit);
+    }
+
+    visit(root);
+  };
+}
+
+export interface DocumentMatch {
+  line: number;
+  snippet: string;
+}
+
+export function matchDocument(content: string, query: string): DocumentMatch[] {
+  const matches: DocumentMatch[] = [];
+  const lines = content.split('\n');
+  for (let index = 0; index < lines.length && matches.length < 8; index += 1) {
+    const line = lines[index].trim();
+    const position = line.toLowerCase().indexOf(query);
+    if (position === -1) continue;
+    const start = Math.max(0, position - 34);
+    const end = Math.min(line.length, position + query.length + 48);
+    const snippet = `${start > 0 ? '…' : ''}${line.slice(start, end)}${end < line.length ? '…' : ''}`;
+    matches.push({ line: index + 1, snippet });
+  }
+  return matches;
+}

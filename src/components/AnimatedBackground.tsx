@@ -1,40 +1,80 @@
-import React from 'react';
+import { useContext, useEffect, useRef, useState, type CSSProperties } from 'react';
+import { MotionContext } from './MotionControl';
 
-export const AnimatedBackground: React.FC = () => {
+const markdownMarks = ['#', '##', '###', '- [ ]', '[ ]()', '>', '```', '**', '---', '| : |', '1.', '![ ]()'];
+
+function createMarkdownPattern() {
+  return Array.from({ length: 36 }, (_, index) => ({
+    mark: markdownMarks[Math.floor(Math.random() * markdownMarks.length)],
+    style: {
+      left: `${((index % 6) + 0.28 + Math.random() * 0.45) / 6 * 100}%`,
+      top: `${(Math.floor(index / 6) + 0.28 + Math.random() * 0.45) / 6 * 100}%`,
+      '--mark-size': `${17 + Math.random() * 12}px`,
+      '--mark-angle': `${Math.random() * 26 - 13}deg`,
+    } as CSSProperties,
+  }));
+}
+
+export function AnimatedBackground() {
+  const surface = useRef<HTMLDivElement>(null);
+  const playing = useContext(MotionContext)?.playing ?? false;
+  const [pattern] = useState(createMarkdownPattern);
+
+  useEffect(() => {
+    const backdrop = surface.current;
+    if (!backdrop || !playing) return;
+
+    const preference = window.matchMedia('(any-hover: hover) and (any-pointer: fine)');
+    let frame = 0;
+    let x = 0;
+    let y = 0;
+
+    const clearSpotlight = () => {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      backdrop.removeAttribute('data-pointer-active');
+    };
+
+    const moveSpotlight = (event: PointerEvent) => {
+      if (!preference.matches || event.pointerType === 'touch') return;
+      ({ clientX: x, clientY: y } = event);
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        backdrop.style.setProperty('--home-pointer-x', `${x}px`);
+        backdrop.style.setProperty('--home-pointer-y', `${y}px`);
+        backdrop.setAttribute('data-pointer-active', '');
+        frame = 0;
+      });
+    };
+
+    function handlePointerOut(event: PointerEvent) {
+      if (!event.relatedTarget) clearSpotlight();
+    }
+
+    window.addEventListener('pointermove', moveSpotlight, { passive: true });
+    window.addEventListener('pointerout', handlePointerOut);
+    window.addEventListener('blur', clearSpotlight);
+    preference.addEventListener('change', clearSpotlight);
+    return () => {
+      clearSpotlight();
+      window.removeEventListener('pointermove', moveSpotlight);
+      window.removeEventListener('pointerout', handlePointerOut);
+      window.removeEventListener('blur', clearSpotlight);
+      preference.removeEventListener('change', clearSpotlight);
+    };
+  }, [playing]);
+
   return (
-    <div 
-      id="home-animated-background"
-      aria-hidden="true" 
-      className="fixed inset-0 pointer-events-none overflow-hidden -z-10 bg-slate-50 select-none"
-    >
-      {/* Base soothing ambient radial gradient */}
-      <div className="absolute inset-0 bg-[radial-gradient(circle_at_20%_20%,#e0e7ff_0%,#f8fafc_45%,#f1f5f9_100%)]" />
-
-      {/* Floating Orb 1: Indigo & Violet glow (Top-Left) */}
-      <div
-        className="animate-orb-1 absolute -top-28 -left-28 w-[500px] sm:w-[600px] h-[500px] sm:h-[600px] rounded-full bg-gradient-to-br from-indigo-300/40 via-purple-300/30 to-blue-200/10 blur-3xl transform-gpu"
-      />
-
-      {/* Floating Orb 2: Sky Blue & Cyan glow (Bottom-Right) */}
-      <div
-        className="animate-orb-2 absolute -bottom-28 -right-28 w-[460px] sm:w-[560px] h-[460px] sm:h-[560px] rounded-full bg-gradient-to-tl from-sky-300/35 via-blue-200/25 to-indigo-200/10 blur-3xl transform-gpu"
-      />
-
-      {/* Floating Orb 3: Soft Amber & Warm Rose shimmer (Center-Right) */}
-      <div
-        className="animate-orb-3 absolute top-1/3 right-1/4 w-[380px] sm:w-[460px] h-[380px] sm:h-[460px] rounded-full bg-gradient-to-tr from-amber-200/30 via-rose-200/20 to-purple-200/15 blur-3xl transform-gpu"
-      />
-
-      {/* Floating Orb 4: Soft Cyan/Teal accent (Bottom-Left) */}
-      <div
-        className="animate-orb-1 absolute bottom-1/4 left-1/6 w-[360px] sm:w-[440px] h-[360px] sm:h-[440px] rounded-full bg-gradient-to-tr from-cyan-200/25 via-indigo-200/15 to-transparent blur-3xl transform-gpu"
-      />
-
-      {/* Subtle animated pattern overlay for tactile depth */}
-      <div
-        className="animate-mesh-pulse absolute inset-0 bg-[radial-gradient(#6366f1_1.2px,transparent_1.2px)] [background-size:24px_24px] [mask-image:radial-gradient(ellipse_at_center,black_45%,transparent_80%)]"
-      />
+    <div ref={surface} className="home-background fixed inset-0 -z-10 pointer-events-none select-none"
+      data-home-motion={playing ? 'on' : 'off'} aria-hidden="true">
+      <div className="home-background-gradient" />
+      <div className="home-markdown-pattern">
+        {pattern.map(({ mark, style }, index) => <span key={index} style={style}>{mark}</span>)}
+      </div>
+      <div className="home-background-spotlight" />
+      <div className="home-markdown-pattern home-background-emboss">
+        {pattern.map(({ mark, style }, index) => <span key={index} style={style}>{mark}</span>)}
+      </div>
     </div>
   );
-};
-
+}

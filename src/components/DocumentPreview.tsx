@@ -1,15 +1,15 @@
-import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
-import ReactMarkdown from 'react-markdown';
+import React, { useRef, useState, useEffect, useMemo, useCallback, useLayoutEffect, useDeferredValue } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { 
   ArrowLeft, Download, Printer, FileCode, Edit2, Eye, Copy, Check, 
-  Share2, Maximize2, Minimize2, FileText, Settings, AlignJustify, 
+  Share2, Maximize2, Minimize2, FileText, AlignJustify,
   Columns, ChevronLeft, ChevronRight, PanelLeftClose, PanelLeftOpen,
-  Search, FolderArchive, Loader2, ListOrdered, BookOpen, Clock, Sparkles
+  Search, FolderArchive, Loader2, ListOrdered
 } from 'lucide-react';
 import 'highlight.js/styles/github.css';
-import { themes, Theme, ThemeConfig, fontOptions, FontOption } from '../lib/themes';
+import { themes, Theme, ThemeConfig, fontOptions } from '../lib/themes';
 import { clsx } from 'clsx';
 import { Mermaid } from './Mermaid';
 import { CodeBlock } from './CodeBlock';
@@ -18,17 +18,27 @@ import { TableOfContents } from './TableOfContents';
 import { ReadingTimeBadge } from './ReadingTimeBadge';
 import { ThemeDropdown } from './ThemeDropdown';
 import { FontDropdown } from './FontDropdown';
-import { parseHeadings, calculateMetrics, slugify, extractText } from '../lib/markdownUtils';
-import { exportMarkdownToPdf } from '../lib/pdfExport';
+import { calculateMetrics, markMarkdownStructure, matchDocument, extractText, type HeadingItem } from '../lib/markdownUtils';
+import { dirname, normalizePath, type DocumentAssets } from '../lib/documentAssets';
+import { MarkdownImage } from './MarkdownImage';
+import { readSetting, writeSetting, type ReadingPosition } from '../lib/readingSettings';
+import { exportTitle, prepareDocument, type DocumentExport } from '../lib/exportContent';
+import { downloadFile } from '../lib/imageExport';
+import { ReaderAnnotations } from './ReaderAnnotations';
+import { MotionContext, MotionControl } from './MotionControl';
 
 export interface FolderFileInfo {
   path: string;
   name: string;
+  content: string;
 }
 
 interface DocumentPreviewProps {
   content: string;
   fileName: string;
+  documentKey: string;
+  assets?: DocumentAssets;
+  fileActions?: React.ReactNode;
   onBack: () => void;
   folderFiles?: FolderFileInfo[];
   currentFilePath?: string;
@@ -36,72 +46,59 @@ interface DocumentPreviewProps {
   onContentChange?: (content: string) => void;
 }
 
-function normalizePath(path: string): string {
-  const parts = path.replace(/\\/g, '/').split('/');
-  const stack: string[] = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (stack.length > 0) stack.pop();
-    } else {
-      stack.push(part);
-    }
-  }
-  return stack.join('/');
+interface ReaderPreferences {
+  theme: Theme;
+  font: string;
+  wide: boolean;
+  custom?: ThemeConfig | null;
 }
 
-function dirname(path: string): string {
-  const normalized = normalizePath(path);
-  const segments = normalized.split('/');
-  segments.pop();
-  return segments.join('/');
+function scrollMotion(): ScrollBehavior {
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
 }
 
 export function DocumentPreview({ 
-  content: initialContent, 
-  fileName, 
+  content,
+  fileName,
+  documentKey,
+  assets,
+  fileActions,
   onBack,
   folderFiles,
   currentFilePath,
   onNavigateToFile,
   onContentChange
 }: DocumentPreviewProps) {
-  const contentRef = useRef<HTMLDivElement>(null);
-  const [currentTheme, setCurrentTheme] = useState<Theme>('light');
+  const contentRef = useRef<HTMLElement>(null);
+  const progressRef = useRef<HTMLDivElement>(null);
+  const pendingLine = useRef<number | undefined>(undefined);
+  const [preferences] = useState(() => readSetting<ReaderPreferences>('reader-preferences'));
+  const [headings, setHeadings] = useState<HeadingItem[]>([]);
+  const [currentTheme, setCurrentTheme] = useState<Theme>(() => preferences?.theme === 'custom' && preferences.custom ? 'custom' : themes.find(theme => theme.id === preferences?.theme)?.id || 'light');
   const [isEditing, setIsEditing] = useState(false);
   const [isFullScreen, setIsFullScreen] = useState(false);
-  const [isWide, setIsWide] = useState(true);
+  const [isWide, setIsWide] = useState(() => preferences?.wide ?? false);
   const [isExplorerCollapsed, setIsExplorerCollapsed] = useState(false);
   const [isTocOpen, setIsTocOpen] = useState(false);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const [explorerSearch, setExplorerSearch] = useState('');
-  const [content, setContent] = useState(initialContent);
-  const [copied, setCopied] = useState(false);
-  const [copyMessage, setCopyMessage] = useState<string | null>(null);
-  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportNotice, setExportNotice] = useState<{ message: string; details?: string[] }>();
   const [showShareMenu, setShowShareMenu] = useState(false);
   const [showThemeEditor, setShowThemeEditor] = useState(false);
-  const [customThemeConfig, setCustomThemeConfig] = useState<ThemeConfig | null>(null);
-  const [selectedFontId, setSelectedFontId] = useState<string>('jakarta');
+  const [customThemeConfig, setCustomThemeConfig] = useState<ThemeConfig | null>(preferences?.custom || null);
+  const [selectedFontId, setSelectedFontId] = useState<string>(preferences?.font || 'jakarta');
+  const motion = React.useContext(MotionContext);
 
   const activeFont = useMemo(() => {
     return fontOptions.find(f => f.id === selectedFontId) || fontOptions[0];
   }, [selectedFontId]);
 
-  // Sync content when initialContent changes
   useEffect(() => {
-    setContent(initialContent);
-  }, [initialContent]);
+    writeSetting('reader-preferences', { theme: currentTheme, font: selectedFontId, wide: isWide, custom: customThemeConfig } satisfies ReaderPreferences);
+  }, [currentTheme, selectedFontId, isWide, customThemeConfig]);
 
-  const handleContentUpdate = (newContent: string) => {
-    setContent(newContent);
-    onContentChange?.(newContent);
-  };
-
-  const isFolderMode = Boolean(folderFiles && folderFiles.length > 0 && onNavigateToFile);
-
-  // Parse headings for Table of Contents
-  const headings = useMemo(() => parseHeadings(content), [content]);
+  const isFolderMode = Boolean(folderFiles?.length && onNavigateToFile);
 
   // Calculate word count, char count, reading time
   const metrics = useMemo(() => calculateMetrics(content), [content]);
@@ -126,19 +123,16 @@ export function DocumentPreview({
     if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('http://') || rawHref.startsWith('https://') || rawHref.startsWith('mailto:')) {
       return null;
     }
-    const cleanHref = rawHref.split('?')[0].split('#')[0];
+    let cleanHref = rawHref.split(/[?#]/)[0];
+    try { cleanHref = decodeURIComponent(cleanHref); } catch { /* Use the original path. */ }
     if (!cleanHref) return null;
 
-    if (folderPathLookup.has(cleanHref)) return folderPathLookup.get(cleanHref)!;
-    if (folderPathLookup.has(cleanHref.toLowerCase())) return folderPathLookup.get(cleanHref.toLowerCase())!;
-
-    if (currentFilePath) {
-      const baseDir = dirname(currentFilePath);
-      const combined = baseDir ? `${baseDir}/${cleanHref}` : cleanHref;
-      const normalized = normalizePath(combined);
-      if (folderPathLookup.has(normalized)) return folderPathLookup.get(normalized)!;
-      if (folderPathLookup.has(normalized.toLowerCase())) return folderPathLookup.get(normalized.toLowerCase())!;
-    }
+    const normalized = normalizePath(cleanHref.startsWith('/') ? cleanHref : dirname(currentFilePath || '') + cleanHref);
+    const exact = folderPathLookup.get(normalized) || folderPathLookup.get(normalized.toLowerCase());
+    if (exact) return exact;
+    const rootPath = normalizePath(cleanHref);
+    const root = folderPathLookup.get(rootPath) || folderPathLookup.get(rootPath.toLowerCase());
+    if (root) return root;
 
     const basename = cleanHref.split('/').pop() || cleanHref;
     if (folderPathLookup.has(basename.toLowerCase())) return folderPathLookup.get(basename.toLowerCase())!;
@@ -184,41 +178,86 @@ export function DocumentPreview({
     };
   }, [activeThemeConfig]);
 
-  // Scroll spy to highlight active heading in TOC
-  useEffect(() => {
-    if (!isTocOpen || headings.length === 0) return;
-
-    const handleScroll = () => {
-      const scrollPosition = window.scrollY + 120;
-      for (let i = headings.length - 1; i >= 0; i--) {
-        const el = document.getElementById(headings[i].id);
-        if (el) {
-          const top = el.getBoundingClientRect().top + window.scrollY;
-          if (scrollPosition >= top) {
-            setActiveHeadingId(headings[i].id);
-            return;
-          }
-        }
-      }
-      if (headings.length > 0) {
-        setActiveHeadingId(headings[0].id);
-      }
-    };
-
-    window.addEventListener('scroll', handleScroll, { passive: true });
-    handleScroll();
-    return () => window.removeEventListener('scroll', handleScroll);
-  }, [isTocOpen, headings]);
-
   const handleSelectHeading = (id: string) => {
-    setActiveHeadingId(id);
     const element = document.getElementById(id);
-    if (element) {
-      const yOffset = -80; // Account for sticky header
-      const y = element.getBoundingClientRect().top + window.pageYOffset + yOffset;
-      window.scrollTo({ top: y, behavior: 'smooth' });
-    }
+    if (!element || !contentRef.current?.contains(element)) return;
+    setActiveHeadingId(id);
+    element.scrollIntoView({ behavior: scrollMotion(), block: 'start' });
   };
+
+  function showSearchLine(line: number) {
+    const article = contentRef.current;
+    if (!article) return;
+    const blocks = Array.from(article.querySelectorAll<HTMLElement>('[data-source-line]'));
+    const match = blocks.reverse().find(node => Number(node.dataset.sourceLine) <= line) || blocks.at(-1);
+    if (!match) return;
+    article.querySelector('.reader-search-hit')?.classList.remove('reader-search-hit');
+    match.classList.add('reader-search-hit');
+    match.setAttribute('tabindex', '-1');
+    match.focus({ preventScroll: true });
+    match.scrollIntoView({ behavior: scrollMotion(), block: 'center' });
+  }
+
+  useLayoutEffect(() => {
+    const article = contentRef.current;
+    if (!article) return;
+    const items = Array.from(article.querySelectorAll<HTMLElement>('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]'))
+      .map(element => ({ id: element.id, text: element.textContent || '', level: Number(element.tagName[1]) }));
+    setHeadings(items);
+  }, [content, currentFilePath]);
+
+  useLayoutEffect(() => {
+    if (pendingLine.current !== undefined) {
+      const line = pendingLine.current;
+      pendingLine.current = undefined;
+      showSearchLine(line);
+      return;
+    }
+    const position = readSetting<ReadingPosition>(`position:${documentKey}`);
+    const anchor = position?.heading && document.getElementById(position.heading);
+    const top = anchor ? window.scrollY + anchor.getBoundingClientRect().top : 0;
+    window.scrollTo({ top: Math.max(0, top + (position?.offset || 0)), behavior: 'instant' });
+  }, [documentKey]);
+
+  useEffect(() => {
+    if (isEditing) return;
+    let frame = 0;
+    let pending: ReadingPosition | undefined;
+    const save = () => {
+      if (pending) writeSetting(`position:${documentKey}`, pending);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const update = () => {
+      const scrollY = window.scrollY;
+      const height = document.documentElement.scrollHeight - window.innerHeight;
+      if (progressRef.current) progressRef.current.style.transform = `scaleX(${height > 0 ? scrollY / height : 0})`;
+      let anchor: HTMLElement | null = null;
+      for (const heading of headings) {
+        const element = document.getElementById(heading.id);
+        if (element && element.getBoundingClientRect().top <= 160) anchor = element;
+      }
+      setActiveHeadingId(anchor?.id || headings[0]?.id || null);
+      pending = { heading: anchor?.id, offset: anchor ? -anchor.getBoundingClientRect().top : scrollY };
+    };
+    const onScroll = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(update);
+      clearTimeout(timer);
+      timer = setTimeout(save, 200);
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll);
+    window.addEventListener('pagehide', save);
+    update();
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+      window.removeEventListener('pagehide', save);
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      save();
+    };
+  }, [headings, documentKey, isEditing]);
 
   const handleThemeChange = (themeId: Theme) => {
     setCurrentTheme(themeId);
@@ -232,13 +271,35 @@ export function DocumentPreview({
     setCurrentTheme('custom');
   };
 
-  // Filtered files for explorer sidebar
+  const deferredSearch = useDeferredValue(explorerSearch);
   const filteredFolderFiles = useMemo(() => {
     if (!folderFiles) return [];
-    if (!explorerSearch.trim()) return folderFiles;
-    const q = explorerSearch.toLowerCase();
-    return folderFiles.filter(f => f.path.toLowerCase().includes(q) || f.name.toLowerCase().includes(q));
-  }, [folderFiles, explorerSearch]);
+    const query = deferredSearch.trim().toLowerCase();
+    return folderFiles.map(file => ({
+      file,
+      matches: query ? matchDocument(file.content, query) : [],
+      matchesName: file.path.toLowerCase().includes(query) || file.name.toLowerCase().includes(query),
+    })).filter(result => result.matchesName || result.matches.length > 0);
+  }, [folderFiles, deferredSearch]);
+
+  const openSearchResult = (path: string, line: number) => {
+    if (path === currentFilePath) showSearchLine(line);
+    else {
+      pendingLine.current = line;
+      onNavigateToFile?.(path);
+    }
+  };
+
+  function addSectionComment(line: number, comment: string) {
+    const lines = content.split(/\r?\n/);
+    const headings = Array.from(contentRef.current?.querySelectorAll<HTMLElement>('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]') || []);
+    const next = headings.map(element => Number(element.dataset.sourceLine)).find(start => start > line);
+    let end = next ? next - 1 : lines.length;
+    while (end > 0 && !lines[end - 1].trim()) end -= 1;
+    const note = comment.split(/\r?\n/).map(value => `> ${value.replace(/[\\<>`*_\[\]]/g, '\\$&')}`);
+    lines.splice(end, 0, '', '> **Comment** #comment', '>', ...note, '');
+    onContentChange?.(lines.join(content.includes('\r\n') ? '\r\n' : '\n'));
+  }
 
   const currentFolderIndex = useMemo(() => {
     if (!folderFiles || !currentFilePath) return -1;
@@ -257,195 +318,97 @@ export function DocumentPreview({
     }
   };
 
-  const handleCopyHtml = () => {
-    if (contentRef.current) {
-      navigator.clipboard.writeText(contentRef.current.innerHTML);
-      setCopied(true);
-      setCopyMessage('Copied HTML!');
-      setTimeout(() => {
-        setCopied(false);
-        setCopyMessage(null);
-      }, 2000);
-    }
-  };
-
-  const handleExportGoogleDocs = async () => {
-    if (!contentRef.current) return;
-    try {
-      const clone = contentRef.current.cloneNode(true) as HTMLElement;
-
-      // 1. Remove interactive UI elements like copy buttons, toolbars, etc.
-      clone.querySelectorAll('button').forEach(btn => btn.remove());
-
-      // 2. Replace Mermaid diagram containers with the raw Mermaid code in a styled pre block
-      const mermaidContainers = clone.querySelectorAll('[data-role="mermaid-container"]');
-      mermaidContainers.forEach(container => {
-        const code = container.getAttribute('data-mermaid-code') || '';
-        const pre = document.createElement('pre');
-        pre.className = 'mermaid-code';
-        pre.setAttribute(
-          'style',
-          'font-family: Consolas, "Courier New", Courier, monospace; background-color: #f8fafc; color: #0f172a; padding: 14px; border-radius: 6px; border: 1px solid #cbd5e1; white-space: pre-wrap; word-break: break-word; margin: 16px 0; font-size: 13px; line-height: 1.5;'
-        );
-        const codeEl = document.createElement('code');
-        codeEl.textContent = code;
-        pre.appendChild(codeEl);
-
-        container.replaceWith(pre);
-      });
-
-      // Cleanup any dangling diagram SVGs if any
-      clone.querySelectorAll('.mermaid-diagram').forEach(diagram => {
-        if (clone.contains(diagram)) {
-          diagram.remove();
-        }
-      });
-
-      const processedHtml = clone.innerHTML;
-      const plainText = clone.innerText;
-
-      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard && navigator.clipboard.write) {
-        const blobHtml = new Blob([processedHtml], { type: 'text/html' });
-        const blobText = new Blob([plainText], { type: 'text/plain' });
-        await navigator.clipboard.write([
-          new ClipboardItem({
-            'text/html': blobHtml,
-            'text/plain': blobText,
-          }),
-        ]);
-      } else {
-        await navigator.clipboard.writeText(plainText);
-      }
-
-      setCopied(true);
-      setCopyMessage('Copied for Google Docs!');
-      setTimeout(() => {
-        setCopied(false);
-        setCopyMessage(null);
-      }, 2500);
-    } catch (err) {
-      console.error('Failed to copy for Google Docs:', err);
-      if (contentRef.current) {
-        navigator.clipboard.writeText(contentRef.current.innerText);
-        setCopied(true);
-        setCopyMessage('Copied text!');
-        setTimeout(() => {
-          setCopied(false);
-          setCopyMessage(null);
-        }, 2000);
-      }
-    }
-  };
-
-  const handleDownloadHtml = () => {
-    if (!contentRef.current) return;
-    const activeClass = themes.find(t => t.id === currentTheme)?.className || '';
-    const styleVariables = Object.entries(activeThemeConfig.variables)
-      .map(([k, v]) => `${k}: ${v};`)
-      .join('\n');
-
-    const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${fileName.replace(/\.md$/, '')}</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500&family=Lora:ital,wght@0,400;0,600;1,400&family=Merriweather:ital,wght@0,300;0,400;0,700;1,300&family=Playfair+Display:ital,wght@0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <style>
-    :root {
-      ${styleVariables}
-    }
-    body {
-      background-color: var(--md-bg);
-      color: var(--md-text);
-      font-family: var(--md-font-body);
-      line-height: 1.6;
-      padding: 2rem;
-      max-width: 52rem;
-      margin: 0 auto;
-    }
-    h1, h2, h3, h4, h5, h6 {
-      font-family: var(--md-font-heading);
-      color: var(--md-heading);
-    }
-    a { color: var(--md-link); text-decoration: underline; }
-    blockquote { border-left: 4px solid var(--md-quote-border); color: var(--md-quote-text); padding-left: 1rem; margin: 1.5rem 0; font-style: italic; }
-    code { background: var(--md-code-bg); padding: 0.2em 0.4em; border-radius: 4px; font-family: var(--md-font-code); font-size: 0.85em; }
-    pre { background: var(--md-code-bg); padding: 1rem; border-radius: 8px; overflow-x: auto; border: 1px solid var(--md-border); }
-    pre code { background: transparent; padding: 0; }
-    table { width: 100%; border-collapse: collapse; margin: 1.5rem 0; }
-    th, td { border: 1px solid var(--md-border); padding: 0.5rem 1rem; }
-    th { background: var(--md-code-bg); }
-    hr { border: 0; border-top: 1px solid var(--md-border); margin: 2rem 0; }
-    img { max-width: 100%; height: auto; border-radius: 8px; }
-  </style>
-</head>
-<body class="${activeClass}">
-  <main class="markdown-content">
-    ${contentRef.current.innerHTML}
-  </main>
-</body>
-</html>`;
-
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${fileName.replace(/\.md$/, '')}.html`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleDownloadPdf = async () => {
-    if (!contentRef.current) return;
-    setIsGeneratingPdf(true);
-
-    try {
-      await exportMarkdownToPdf({
-        contentElement: contentRef.current,
-        fileName,
-        themeConfig: activeThemeConfig,
-      });
-    } catch (error) {
-      console.error('Failed to generate PDF:', error);
-      alert('Failed to generate PDF. Please try again.');
-    } finally {
-      setIsGeneratingPdf(false);
-    }
-  };
-
-  const handlePrint = () => {
-    window.print();
-  };
-
   const isDarkMode = activeThemeConfig.isDark;
 
-  // Heading component helper with anchor slug IDs
-  const createHeading = (Tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') => {
-    return ({ children, ...props }: any) => {
-      const text = extractText(children);
-      const id = slugify(text);
-      return (
-        <Tag 
-          id={id} 
-          {...props} 
-          className={clsx("group relative scroll-mt-24", props.className)}
-          style={{ fontFamily: activeFont.fontHeading, ...props.style }}
-        >
-          {children}
-        </Tag>
-      );
-    };
-  };
+  const markdownComponents = useMemo<Components>(() => ({
+    img: ({ node: _node, ...props }) => <MarkdownImage {...props} assets={assets} documentPath={currentFilePath || ''} />,
+    a({ href, children, node: _node, ...props }) {
+      const targetPath = href && resolveInternalFile(href);
+      if (targetPath && onNavigateToFile) {
+        return <a href={href} {...props} onClick={event => { event.preventDefault(); onNavigateToFile(targetPath); }}>{children}</a>;
+      }
+      const external = Boolean(href && /^(?:https?:)?\/\//i.test(href));
+      return <a href={href} target={external ? '_blank' : undefined} rel={external ? 'noopener noreferrer' : undefined} {...props}>{children}</a>;
+    },
+    pre({ children, node, ...props }) {
+      const code = React.isValidElement<{ className?: string; children?: React.ReactNode }>(children) ? children.props : undefined;
+      const language = /language-([\w-]+)/.exec(code?.className || '')?.[1];
+      if (language === 'mermaid') {
+        return <div data-source-line={node?.position?.start.line}><Mermaid chart={extractText(code?.children).replace(/\n$/, '')} isDark={isDarkMode} /></div>;
+      }
+      if (language) return <CodeBlock className={code?.className} data-source-line={node?.position?.start.line}>{code?.children}</CodeBlock>;
+      return <pre {...props}>{children}</pre>;
+    },
+  }), [assets, currentFilePath, resolveInternalFile, onNavigateToFile, isDarkMode]);
+
+  const sourceForExport = (): DocumentExport | undefined => contentRef.current ? ({
+    contentElement: contentRef.current, fileName, documentPath: currentFilePath || '', assets,
+  }) : undefined;
+
+  async function runExport(task: (source: DocumentExport) => Promise<string[]>, done: string) {
+    const source = sourceForExport();
+    if (!source || exportBusy) return;
+    setShowShareMenu(false);
+    setExportNotice(undefined);
+    setExportBusy(true);
+    try {
+      const details = await task(source);
+      setExportNotice({ message: details.length ? `${done} · Images unavailable` : done, details });
+    } catch (error) {
+      console.warn('Export failed.', error);
+      setExportNotice({ message: 'Export failed. Try again.' });
+    } finally {
+      setExportBusy(false);
+    }
+  }
+
+  async function copyHtmlSource(source: DocumentExport) {
+    const prepared = prepareDocument(source, 'svg');
+    if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+      await navigator.clipboard.write([new ClipboardItem({
+        'text/plain': prepared.then(({ content }) => new Blob([content.innerHTML], { type: 'text/plain' })),
+      })]);
+    } else {
+      await navigator.clipboard.writeText((await prepared).content.innerHTML);
+    }
+    return (await prepared).omissions;
+  }
+
+  async function copyForGoogleDocs(source: DocumentExport) {
+    if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
+      throw new Error('Rich clipboard access is unavailable.');
+    }
+    const prepared = prepareDocument(source, 'png', { keepSectionLinks: false });
+    await navigator.clipboard.write([new ClipboardItem({
+      'text/html': prepared.then(({ content }) => new Blob([content.innerHTML], { type: 'text/html' })),
+      'text/plain': prepared.then(({ content }) => new Blob([content.textContent || ''], { type: 'text/plain' })),
+    })]);
+    return (await prepared).omissions;
+  }
+
+  async function downloadHtml(source: DocumentExport) {
+    const { content: documentContent, omissions } = await prepareDocument(source, 'svg');
+    const variables = Object.entries(activeThemeConfig.variables).map(([key, value]) => `${key}:${value}`).join(';');
+    const title = document.createElement('title');
+    title.textContent = exportTitle(fileName);
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">${title.outerHTML}
+      <style>:root{${variables}}body{margin:2rem auto;padding:0 1rem;max-width:52rem;background:var(--md-bg);color:var(--md-text);font:1rem/1.6 var(--md-font-body)}
+      a{color:var(--md-link)}img{max-width:100%;height:auto}figure{margin:1.5rem 0;text-align:center}
+      pre{overflow:auto;padding:1rem;background:var(--md-code-bg)}table{border-collapse:collapse}th,td{padding:.5rem;border:1px solid var(--md-border)}
+      blockquote{margin-inline:0;padding-inline:1rem;border-inline-start:3px solid var(--md-blockquote-border)}</style></head>
+      <body><main>${documentContent.innerHTML}</main></body></html>`;
+    downloadFile(new Blob([html], { type: 'text/html;charset=utf-8' }), `${exportTitle(fileName)}.html`);
+    return omissions;
+  }
 
   return (
     <div 
       className={clsx(
-        "min-h-screen flex flex-col transition-colors duration-200",
+        "reader-document min-h-screen flex flex-col transition-colors duration-200",
         activeThemeConfig.className
       )}
+      data-diagram-motion={motion?.playing ? 'on' : 'off'}
       style={{
         background: activeThemeConfig.variables['--md-stage-bg'] || activeThemeConfig.variables['--md-bg'],
         color: activeThemeConfig.variables['--md-text'],
@@ -453,12 +416,13 @@ export function DocumentPreview({
     >
       {/* Top Navigation & Toolbar */}
       <div 
-        className="sticky top-0 z-20 border-b backdrop-blur-md px-3 sm:px-6 py-2.5 no-print transition-colors"
+        className="reader-toolbar sticky top-0 z-20 border-b backdrop-blur-md px-3 sm:px-6 py-2.5 no-print transition-colors"
         style={{
           backgroundColor: activeThemeConfig.isDark ? 'rgba(15, 23, 42, 0.88)' : 'rgba(255, 255, 255, 0.88)',
           borderColor: activeThemeConfig.variables['--md-border'],
         }}
       >
+        <div className="reader-progress" ref={progressRef} aria-hidden="true" />
         <div className={clsx("mx-auto w-full flex flex-col md:flex-row items-center justify-between gap-3", (isWide || isFolderMode || isTocOpen) ? "max-w-7xl" : "max-w-5xl")}>
           <div className="flex items-center gap-2 w-full md:w-auto flex-wrap">
             <button 
@@ -531,11 +495,7 @@ export function DocumentPreview({
             >
               <ListOrdered className="w-3.5 h-3.5 text-indigo-600" />
               <span>Outline</span>
-              {headings.length > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-indigo-100/80 text-indigo-800">
-                  {headings.length}
-                </span>
-              )}
+
             </button>
 
             {/* Reading Time & Word Count Badge */}
@@ -553,7 +513,6 @@ export function DocumentPreview({
               onClick={() => {
                 setIsEditing((prev) => {
                   const next = !prev;
-                  if (next) setIsWide(true);
                   return next;
                 });
               }}
@@ -604,6 +563,7 @@ export function DocumentPreview({
 
           {/* Typography, Theme Dropdowns, Badge, and Export */}
           <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap justify-end w-full md:w-auto">
+            <MotionControl />
             {/* Font Dropdown */}
             <FontDropdown 
               selectedFontId={selectedFontId}
@@ -623,112 +583,55 @@ export function DocumentPreview({
               bgColor={activeThemeConfig.variables['--md-code-bg']}
             />
 
-            {/* Vibed by Yash Badge */}
-            <div className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border shadow-2xs"
-              style={{
-                backgroundColor: activeThemeConfig.variables['--md-code-bg'],
-                borderColor: activeThemeConfig.variables['--md-border'],
-                color: activeThemeConfig.variables['--md-link'] || '#4f46e5'
-              }}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Vibed by Yash</span>
-            </div>
-
-            <div className="h-4 w-px hidden sm:block" style={{ backgroundColor: activeThemeConfig.variables['--md-border'] }} />
-
-            {/* Share / Export Dropdown */}
             <div className="relative">
-              <button
-                onClick={() => setShowShareMenu(!showShareMenu)}
-                disabled={isGeneratingPdf}
-                className={clsx(
-                  "flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm font-medium text-white rounded-lg transition-colors shadow-xs disabled:opacity-60",
-                  copyMessage ? "bg-emerald-600 hover:bg-emerald-700" : "bg-indigo-600 hover:bg-indigo-700"
-                )}
-              >
-                {isGeneratingPdf ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : copyMessage ? (
-                  <Check className="w-4 h-4 text-white" />
-                ) : (
-                  <Share2 className="w-4 h-4" />
-                )}
-                <span>{isGeneratingPdf ? 'Exporting...' : copyMessage || 'Export'}</span>
+              <button type="button" onClick={() => setShowShareMenu(value => !value)} disabled={exportBusy}
+                aria-expanded={showShareMenu} className="reader-export-button">
+                {exportBusy ? <Loader2 size={16} className="animate-spin" /> : <Share2 size={16} />}
+                <span>{exportBusy ? 'Preparing…' : 'Export'}</span>
               </button>
-
               {showShareMenu && (
-                <div className="absolute right-0 mt-2 w-56 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-30 animate-in fade-in slide-in-from-top-2 text-slate-700">
-                  <button
-                    onClick={() => { handleExportGoogleDocs(); setShowShareMenu(false); }}
-                    className="w-full text-left px-3.5 py-2 text-xs sm:text-sm hover:bg-slate-50 flex items-center gap-2.5"
-                  >
-                    <FileText className="w-4 h-4 text-blue-600" />
-                    <span>Copy for Google Docs</span>
-                  </button>
-                  
-                  <button
-                    onClick={() => { handleCopyHtml(); setShowShareMenu(false); }}
-                    className="w-full text-left px-3.5 py-2 text-xs sm:text-sm hover:bg-slate-50 flex items-center gap-2.5"
-                  >
-                    {copied ? <Check className="w-4 h-4 text-green-600" /> : <Copy className="w-4 h-4 text-slate-500" />}
-                    <span>{copied ? 'Copied!' : 'Copy HTML Code'}</span>
-                  </button>
-
-                  <button
-                    onClick={() => { handleDownloadHtml(); setShowShareMenu(false); }}
-                    className="w-full text-left px-3.5 py-2 text-xs sm:text-sm hover:bg-slate-50 flex items-center gap-2.5"
-                  >
-                    <FileCode className="w-4 h-4 text-orange-600" />
-                    <span>Download HTML File</span>
-                  </button>
-
-                  <div className="h-px bg-slate-100 my-1" />
-
-                  <button
-                    onClick={() => { handleDownloadPdf(); setShowShareMenu(false); }}
-                    className="w-full text-left px-3.5 py-2 text-xs sm:text-sm hover:bg-slate-50 flex items-center gap-2.5"
-                  >
-                    <Download className="w-4 h-4 text-red-600" />
-                    <span>Download PDF</span>
-                  </button>
-
-                  <button
-                    onClick={() => { handlePrint(); setShowShareMenu(false); }}
-                    className="w-full text-left px-3.5 py-2 text-xs sm:text-sm hover:bg-slate-50 flex items-center gap-2.5"
-                  >
-                    <Printer className="w-4 h-4 text-slate-800" />
-                    <span>Print Document</span>
-                  </button>
-                </div>
-              )}
-
-              {showShareMenu && (
-                <div 
-                  className="fixed inset-0 z-20" 
-                  onClick={() => setShowShareMenu(false)}
-                />
+                <>
+                  <div className="fixed inset-0 z-20" onClick={() => setShowShareMenu(false)} />
+                  <div className="reader-export-menu z-30" onKeyDown={event => {
+                    if (event.key === 'Escape') setShowShareMenu(false);
+                  }}>
+                    <button onClick={() => runExport(async source => (await import('../lib/docxExport')).downloadDocx(source), 'Word file downloaded')}>
+                      <FileText size={17} /> <span>Download for Google Docs <small>Word file with embedded images</small></span>
+                    </button>
+                    <button onClick={() => runExport(copyForGoogleDocs, 'Copied for Google Docs')}><Copy size={16} /> Copy for Google Docs</button>
+                    <button onClick={() => runExport(async source => (await import('../lib/notionExport')).downloadNotionZip(source), 'Notion ZIP downloaded')}>
+                      <FolderArchive size={17} /> <span>Download for Notion <small>HTML and images in one ZIP</small></span>
+                    </button>
+                    <button onClick={() => runExport(async source => (await import('../lib/pdfExport')).printDocument(source), 'Print view opened')}>
+                      <Printer size={17} /> Print or save as PDF
+                    </button>
+                    <div className="reader-export-divider" />
+                    <button onClick={() => runExport(async () => {
+                      downloadFile(new Blob([content], { type: 'text/markdown;charset=utf-8' }), `${exportTitle(fileName)}.md`);
+                      return [];
+                    }, 'Markdown downloaded')}><Download size={16} /> Download Markdown</button>
+                    <button onClick={() => runExport(downloadHtml, 'HTML downloaded')}><FileCode size={16} /> Download HTML</button>
+                    <button onClick={() => runExport(copyHtmlSource, 'HTML source copied')}><Copy size={16} /> Copy HTML source</button>
+                  </div>
+                </>
               )}
             </div>
           </div>
         </div>
       </div>
-
-      {/* Path Breadcrumb Bar if in folder mode */}
-      {isFolderMode && currentFilePath && (
-        <div 
-          className="border-b px-4 py-1.5 text-xs flex items-center gap-2 no-print"
-          style={{ 
-            borderColor: activeThemeConfig.variables['--md-border'],
-            backgroundColor: activeThemeConfig.variables['--md-code-bg'],
-            color: activeThemeConfig.variables['--md-text']
-          }}
-        >
-          <FolderArchive className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-          <span className="opacity-60">File:</span>
-          <span className="font-mono font-medium truncate">{currentFilePath}</span>
+      {exportNotice && <div className="reader-notice no-print">
+        <div role="status">
+          {exportNotice.message}
+          {Boolean(exportNotice.details?.length) && <ul>{exportNotice.details?.map(detail => <li key={detail}>{detail}</li>)}</ul>}
         </div>
-      )}
+        <button type="button" className="diagram-button" aria-label="Dismiss export message" onClick={() => setExportNotice(undefined)}>Dismiss</button>
+      </div>}
+
+      <div className="reader-filebar no-print">
+        <FileText size={16} aria-hidden="true" />
+        <span title={currentFilePath || fileName}>{currentFilePath || fileName}</span>
+        {fileActions}
+      </div>
 
       {/* Main Content Layout */}
       <div className={clsx(
@@ -796,7 +699,8 @@ export function DocumentPreview({
                         type="text"
                         value={explorerSearch}
                         onChange={(e) => setExplorerSearch(e.target.value)}
-                        placeholder="Search files..."
+                        aria-label="Search file names and contents"
+                        placeholder="Search file names and contents"
                         className="w-full pl-8 pr-2 py-1 rounded-lg border text-xs outline-none focus:ring-1 focus:ring-indigo-500"
                         style={{
                           borderColor: activeThemeConfig.variables['--md-border'],
@@ -809,27 +713,25 @@ export function DocumentPreview({
 
                   {/* File List */}
                   <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-                    {filteredFolderFiles.map((file, idx) => {
+                    {filteredFolderFiles.map(({ file, matches }) => {
                       const isActive = file.path === currentFilePath;
                       return (
-                        <button
-                          key={file.path}
-                          onClick={() => onNavigateToFile?.(file.path)}
-                          className={clsx(
-                            "w-full text-left px-2.5 py-1.5 rounded-lg text-xs transition-colors flex items-center gap-2 group",
-                            isActive ? "font-semibold shadow-xs" : "hover:bg-black/5 opacity-85 hover:opacity-100"
-                          )}
-                          style={{
-                            color: activeThemeConfig.variables['--md-text'],
-                            backgroundColor: isActive ? activeThemeConfig.variables['--md-code-bg'] : 'transparent',
-                          }}
-                          title={file.path}
-                        >
-                          <span className="opacity-40 text-[10px] font-mono shrink-0 w-3.5 text-right">
-                            {idx + 1}.
-                          </span>
-                          <span className="truncate">{file.path}</span>
-                        </button>
+                        <div key={file.path}>
+                          <button
+                            type="button" onClick={() => onNavigateToFile?.(file.path)}
+                            className={clsx('reader-file-button', isActive && 'reader-file-active')}
+                            aria-current={isActive ? 'page' : undefined} title={file.path}
+                          >
+                            <FileText size={14} aria-hidden="true" /><span>{file.path}</span>
+                          </button>
+                          {matches.map(match => (
+                            <button type="button" className="reader-file-match" key={match.line}
+                              onClick={() => openSearchResult(file.path, match.line)}
+                              title={`${file.path}, line ${match.line}`}>
+                              <span>{match.line}</span>{match.snippet}
+                            </button>
+                          ))}
+                        </div>
                       );
                     })}
                     {filteredFolderFiles.length === 0 && (
@@ -885,7 +787,8 @@ export function DocumentPreview({
                 </div>
                 <textarea
                   value={content}
-                  onChange={(e) => handleContentUpdate(e.target.value)}
+                  onChange={(e) => onContentChange?.(e.target.value)}
+                  aria-label="Markdown source"
                   className={clsx(
                     "flex-1 w-full p-4 font-mono text-xs sm:text-sm focus:outline-none resize-none leading-relaxed",
                     isFullScreen ? "rounded-none border-0" : "rounded-b-xl border"
@@ -922,9 +825,9 @@ export function DocumentPreview({
               <article 
                 ref={contentRef}
                 className={clsx(
-                  "shadow-md border p-6 sm:p-10 md:p-12 print:shadow-none print:border-0 print:p-0 markdown-content transition-all duration-200",
+                  "reader-paper border p-5 sm:p-10 md:p-12 print:shadow-none print:border-0 print:p-0 markdown-content",
                   themes.find(t => t.id === currentTheme)?.className,
-                  isEditing ? (isFullScreen ? "rounded-none border-0 min-h-full" : "rounded-b-xl border-t-0 min-h-[calc(100%-40px)]") : "rounded-2xl"
+                  isEditing ? (isFullScreen ? "rounded-none border-0 min-h-full" : "rounded-b-xl border-t-0 min-h-[calc(100%-40px)]") : isWide ? "rounded-2xl" : "rounded-2xl reader-paper-narrow"
                 )}
                 style={{
                   backgroundColor: activeThemeConfig.variables['--md-bg'],
@@ -933,61 +836,10 @@ export function DocumentPreview({
                   fontFamily: activeFont.fontBody,
                 }}
               >
-                <ReactMarkdown 
-                  remarkPlugins={[remarkGfm]} 
-                  rehypePlugins={[rehypeHighlight]}
-                  components={{
-                    h1: createHeading('h1'),
-                    h2: createHeading('h2'),
-                    h3: createHeading('h3'),
-                    h4: createHeading('h4'),
-                    h5: createHeading('h5'),
-                    h6: createHeading('h6'),
-                    a({ href, children, ...props }: any) {
-                      const targetPath = resolveInternalFile(href);
-                      if (targetPath && onNavigateToFile) {
-                        return (
-                          <a
-                            href={href}
-                            {...props}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              onNavigateToFile(targetPath);
-                            }}
-                            className={clsx('cursor-pointer underline decoration-dotted font-medium text-indigo-600 hover:text-indigo-800', props.className)}
-                            title={`Open ${targetPath}`}
-                          >
-                            {children}
-                          </a>
-                        );
-                      }
-                      return (
-                        <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-                          {children}
-                        </a>
-                      );
-                    },
-                    code({node, inline, className, children, ...props}: any) {
-                      const match = /language-(\w+)/.exec(className || '');
-                      const isMermaid = match && match[1] === 'mermaid';
-                      
-                      if (!inline && isMermaid) {
-                        return <Mermaid chart={String(children).replace(/\n$/, '')} isDark={isDarkMode} />;
-                      }
-
-                      return !inline && match ? (
-                        <div className="relative group my-4">
-                          <CodeBlock className={className} {...props}>
-                            {children}
-                          </CodeBlock>
-                        </div>
-                      ) : (
-                        <code className={className} {...props}>
-                          {children}
-                        </code>
-                      );
-                    }
-                  }}
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  rehypePlugins={[markMarkdownStructure, [rehypeHighlight, { plainText: ['mermaid'] }]]}
+                  components={markdownComponents}
                 >
                   {content}
                 </ReactMarkdown>
@@ -1004,6 +856,7 @@ export function DocumentPreview({
           initialConfig={customThemeConfig || undefined}
         />
       )}
+      {!isEditing && onContentChange && <ReaderAnnotations key={documentKey} article={contentRef} documentKey={documentKey} content={content} onComment={addSectionComment} />}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import { parseGitHubUrl, fetchGitHubRepoMarkdown, unpackZipArchive } from '../lib/remoteLoaders';
+import { imageType, normalizePath, type DocumentAssets } from '../lib/documentAssets';
 
 export interface FolderItem {
   path: string;
@@ -13,12 +14,14 @@ export interface FolderItem {
 }
 
 interface FileUploadProps {
-  onFileLoaded: (content: string, fileName: string) => void;
-  onFolderLoaded?: (files: FolderItem[], title?: string) => void;
+  onFileLoaded: (content: string, fileName: string, handle?: FileSystemFileHandle) => void;
+  onFolderLoaded?: (files: FolderItem[], title?: string, assets?: DocumentAssets) => void;
   initialMode?: 'paste' | 'file' | 'folder' | 'github' | 'zip';
 }
 
 export type Tab = 'paste' | 'file' | 'folder' | 'github' | 'zip';
+
+type LocalFilePicker = (options: { types: Array<{ description: string; accept: Record<string, string[]> }> }) => Promise<FileSystemFileHandle[]>;
 
 const GITHUB_PRESETS = [
   { label: 'MD-Viewer', url: 'yd-singh/MD-Viewer' },
@@ -56,7 +59,7 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
     setIsDragging(false);
   }, []);
 
-  const processSingleMarkdownFile = useCallback((file: File) => {
+  const processSingleMarkdownFile = useCallback((file: File, handle?: FileSystemFileHandle) => {
     setError(null);
     const validExtensions = ['.md', '.markdown', '.txt'];
     const lowerName = file.name.toLowerCase();
@@ -70,7 +73,7 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
     const reader = new FileReader();
     reader.onload = (e) => {
       const content = (e.target?.result as string) || '';
-      onFileLoaded(content, file.name);
+      onFileLoaded(content, file.name, handle);
     };
     reader.onerror = () => {
       setError('Error reading file.');
@@ -78,19 +81,36 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
     reader.readAsText(file);
   }, [onFileLoaded]);
 
+  async function openLocalFile() {
+    const picker = (window as Window & { showOpenFilePicker?: LocalFilePicker }).showOpenFilePicker;
+    if (!picker) {
+      singleFileInputRef.current?.click();
+      return;
+    }
+    try {
+      const [handle] = await picker.call(window, { types: [{ description: 'Markdown and text files', accept: { 'text/plain': ['.md', '.markdown', '.txt'] } }] });
+      if (handle) processSingleMarkdownFile(await handle.getFile(), handle);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      if (error instanceof DOMException && error.name === 'SecurityError') {
+        singleFileInputRef.current?.click();
+      } else setError('Could not open the file. Try choosing it again.');
+    }
+  }
+
   const processZipFile = async (file: File) => {
     setIsProcessing(true);
     setError(null);
     setProcessingStatus('Decompressing ZIP archive...');
 
     try {
-      const items = await unpackZipArchive(file, (status) => {
+      const { documents: items, assets } = await unpackZipArchive(file, (status) => {
         setProcessingStatus(status);
       });
 
       if (onFolderLoaded) {
         const archiveName = file.name.replace(/\.zip$/i, '');
-        onFolderLoaded(items, archiveName);
+        onFolderLoaded(items, archiveName, assets);
       } else {
         onFileLoaded(items[0].content, items[0].name);
       }
@@ -172,7 +192,12 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
       });
 
       if (onFolderLoaded) {
-        onFolderLoaded(parsedItems);
+        const files = new Map<string, Blob>();
+        for (const { path, file } of fileEntries) {
+          const type = imageType(path);
+          if (type) files.set(normalizePath(path), file.slice(0, file.size, type));
+        }
+        onFolderLoaded(parsedItems, undefined, { files });
       } else {
         onFileLoaded(parsedItems[0].content, parsedItems[0].name);
       }
@@ -197,6 +222,15 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
     // 1. Check if dropped file is a ZIP archive
     if (files.length === 1 && files[0].name.toLowerCase().endsWith('.zip')) {
       await processZipFile(files[0]);
+      return;
+    }
+
+    if (files.length === 1 && /\.(md|markdown|txt)$/i.test(files[0].name)) {
+      const file = files[0];
+      const item = items[0] as DataTransferItem & { getAsFileSystemHandle?: () => Promise<FileSystemHandle | null> };
+      const handle = await item?.getAsFileSystemHandle?.().catch(() => null);
+      if (handle?.kind === 'file') processSingleMarkdownFile(file, handle as FileSystemFileHandle);
+      else processSingleMarkdownFile(file);
       return;
     }
 
@@ -276,12 +310,12 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
     setProcessingStatus(`Connecting to github.com/${parsed.owner}/${parsed.repo}...`);
 
     try {
-      const items = await fetchGitHubRepoMarkdown(parsed, (status) => {
+      const { documents: items, assets } = await fetchGitHubRepoMarkdown(parsed, (status) => {
         setProcessingStatus(status);
       });
 
       if (onFolderLoaded) {
-        onFolderLoaded(items, `${parsed.owner}/${parsed.repo}`);
+        onFolderLoaded(items, `${parsed.owner}/${parsed.repo}`, assets);
       } else {
         onFileLoaded(items[0].content, items[0].name);
       }
@@ -380,7 +414,6 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
-            onClick={() => singleFileInputRef.current?.click()}
             className={clsx(
               "relative border-2 border-dashed rounded-2xl p-6 sm:p-9 transition-all duration-200 ease-in-out flex flex-col items-center justify-center text-center cursor-pointer group flex-1",
               isDragging 
@@ -410,9 +443,7 @@ export function FileUpload({ onFileLoaded, onFolderLoaded, initialMode = 'paste'
             <p className="text-base font-semibold text-slate-900 mb-1">
               Drop a file here
             </p>
-            <p className="text-xs text-indigo-600 font-medium mb-3">
-              or click to choose one
-            </p>
+            <button type="button" onClick={openLocalFile} className="reader-export-button my-2">Choose file</button>
 
             <span className="text-[11px] font-mono text-slate-400 bg-slate-50 px-2.5 py-1 rounded-full border border-slate-150">
               .md, .markdown, .txt

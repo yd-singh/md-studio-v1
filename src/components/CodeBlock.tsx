@@ -1,43 +1,28 @@
-import React, { useState } from 'react';
+import { useState, type HTMLAttributes } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { clsx } from 'clsx';
+import { extractText } from '../lib/markdownUtils';
 
-interface CodeBlockProps extends React.HTMLAttributes<HTMLElement> {
-  inline?: boolean;
-  className?: string;
-  children?: React.ReactNode;
-}
-
-export const CodeBlock: React.FC<CodeBlockProps> = ({ inline, className, children, ...props }) => {
+export function CodeBlock({ className, children, ...props }: HTMLAttributes<HTMLDivElement>) {
   const [copied, setCopied] = useState(false);
 
-  if (inline) {
-    return (
-      <code className={className} {...props}>
-        {children}
-      </code>
-    );
+  async function copyCode() {
+    await navigator.clipboard.writeText(extractText(children).replace(/\n$/, ''));
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
   }
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(String(children).replace(/\n$/, '')).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
-  };
-
   return (
-    <div className="relative group">
+    <div className="relative group" {...props}>
       <button
-        onClick={handleCopy}
-        className="absolute right-2 top-2 p-1.5 rounded-md bg-white/10 text-white/70 hover:text-white hover:bg-white/20 opacity-0 group-hover:opacity-100 transition-all z-10"
-        title="Copy code"
+        type="button"
+        onClick={copyCode}
+        className="absolute right-2 top-2 p-1.5 rounded-md diagram-button no-print"
+        aria-label={copied ? 'Code copied' : 'Copy code'}
       >
-        {copied ? <Check className="w-3.5 h-3.5 text-green-400" /> : <Copy className="w-3.5 h-3.5" />}
+        {copied ? <Check size={15} /> : <Copy size={15} />}
       </button>
-      <code className={clsx(className, "block")} {...props}>
-        {children}
-      </code>
+      <pre><code className={clsx(className, 'block')}>{children}</code></pre>
     </div>
   );
-};
+}

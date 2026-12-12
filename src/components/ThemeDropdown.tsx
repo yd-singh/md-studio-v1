@@ -40,7 +40,7 @@ export const ThemeDropdown: React.FC<ThemeDropdownProps> = ({
   }, [isOpen]);
 
   return (
-    <div className="relative inline-block text-left" ref={dropdownRef}>
+    <div className="reader-style-control relative inline-block text-left" ref={dropdownRef}>
       <button
         type="button"
         onClick={() => setIsOpen(!isOpen)}
@@ -51,19 +51,21 @@ export const ThemeDropdown: React.FC<ThemeDropdownProps> = ({
           backgroundColor: bgColor || 'transparent',
         }}
         title="Select Theme"
+        aria-label={`Theme, ${activeTheme.label}`}
+        aria-expanded={isOpen}
       >
         <span
           className="w-3 h-3 rounded-full border border-black/10 shadow-2xs shrink-0"
           style={{ backgroundColor: activeTheme.accentColor }}
         />
         <Palette className="w-3.5 h-3.5 opacity-70" />
-        <span className="font-semibold">{activeTheme.label}</span>
+        <span className="reader-style-label font-semibold">{activeTheme.label}</span>
         <ChevronDown className={`w-3.5 h-3.5 opacity-60 transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (
         <div 
-          className="absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl bg-white dark:bg-slate-900 shadow-2xl border border-slate-200/90 dark:border-slate-800 py-2 z-50 animate-in fade-in slide-in-from-top-2 text-slate-800 dark:text-slate-200 focus:outline-hidden"
+          className="reader-style-menu absolute right-0 mt-2 w-72 sm:w-80 rounded-2xl bg-white dark:bg-slate-900 shadow-2xl border border-slate-200/90 dark:border-slate-800 py-2 z-50 animate-in fade-in slide-in-from-top-2 text-slate-800 dark:text-slate-200 focus:outline-hidden"
           style={{ maxHeight: 'calc(100vh - 120px)', overflowY: 'auto' }}
         >
           <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
