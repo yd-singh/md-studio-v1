@@ -41,6 +41,8 @@ Open [localhost:3000](http://localhost:3000). No API key or `.env` file is requi
 
 Connect this repository in **Workers & Pages → your Worker → Settings → Build**.
 
+Set the production branch to `main` so pushes to it automatically build and deploy the Worker.
+
 | Setting | Value |
 | --- | --- |
 | Root directory | `/` |
